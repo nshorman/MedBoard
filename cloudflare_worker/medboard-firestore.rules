@@ -1,0 +1,155 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Super-Admin (Phoenix or Custom Claim): full control including appointing/removing Co-Admins & aiProxyUrl
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.token.get('admin', false) == true ||
+        (
+          request.auth.token.email != null &&
+          request.auth.token.email.lower() == 'phoenix@imp2.app'
+        )
+      );
+    }
+
+    // Admin (Super-Admin OR appointed Co-Admin with role == 'admin' in users/{uid})
+    function isAdmin() {
+      return isSuperAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') == 'admin'
+      );
+    }
+
+    // 1. Public App Configuration
+    //    - Super-Admin can update any setting (including aiProxyUrl)
+    //    - Co-Admin can update announcements/trial/feature toggles but CANNOT redirect aiProxyUrl
+    match /config/app {
+      allow read: if true;
+      allow create, delete: if isSuperAdmin();
+      allow update: if isSuperAdmin() || (
+        isAdmin() &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['aiProxyUrl'])
+      );
+    }
+
+    // 2. User Profiles & Cloud Sync State (v2.2 Hardened)
+    match /users/{userId} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+
+      // P0 Hardened Create: prevents self-minting lifetime subscriptions or admin privilege
+      // Safely handles missing config/app doc via exists() guard
+      allow create: if isSuperAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        (
+          !exists(/databases/$(database)/documents/config/app) ||
+          get(/databases/$(database)/documents/config/app).data.get('allowSignups', true) == true
+        ) &&
+        request.resource.data.get('role', 'user') == 'user' &&
+        request.resource.data.get('subMonths', 1) == 1 &&
+        request.resource.data.get('maxDevices', 2) <= 2 &&
+        request.resource.data.subExpiresAt is int &&
+        request.resource.data.subExpiresAt > request.time.toMillis() &&
+        request.resource.data.subExpiresAt <= request.time.toMillis() + (35 * 86400000) &&
+        (
+          !exists(/databases/$(database)/documents/config/app) ||
+          get(/databases/$(database)/documents/config/app).data.get('requireApproval', false) == false ||
+          request.resource.data.get('active', false) == false
+        )
+      );
+
+      // Role-tiered Update (v2.2):
+      //  - Super-Admin: full control (including role: 'admin' <-> 'user')
+      //  - Co-Admin: manage regular users only; cannot touch 'role' or Phoenix/other admins
+      //  - Regular user: safe sync fields ONLY (includes notesCount & deviceCount; excludes email & role!)
+      allow update: if isSuperAdmin() || (
+        isAdmin() &&
+        resource.data.get('email', '').lower() != 'phoenix@imp2.app' &&
+        resource.data.get('role', 'user') != 'admin' &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role'])
+      ) || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'stateJson',
+          'devicesJson',
+          'answeredCount',
+          'correctCount',
+          'wrongCount',
+          'notesCount',
+          'deviceCount',
+          'lastSeen',
+          'updatedAt',
+          'username',
+          'appVersion'
+        ])
+      );
+
+      // Delete: Super-Admin can delete any non-self account; Co-Admin can delete regular users only
+      allow delete: if (isSuperAdmin() && request.auth.uid != userId) || (
+        isAdmin() &&
+        resource.data.get('email', '').lower() != 'phoenix@imp2.app' &&
+        resource.data.get('role', 'user') != 'admin'
+      );
+
+      // Owner-only private AI keys (even Super-Admin cannot read)
+      match /secrets/{secretId} {
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
+      }
+    }
+
+    // 3. Group Exam Rooms (Hardened: prevents hostUid forgery & exam tampering)
+    match /group_exams/{examCode} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+        request.resource.data.hostUid == request.auth.uid;
+      allow update: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.hostUid == request.auth.uid ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'participantsJson',
+            'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.hostUid == request.auth.uid);
+    }
+
+    // 4. Question Issue Reports (requires authentic reporterUid)
+    match /reports/{reportId} {
+      allow read, update, delete: if isAdmin();
+      allow create: if isSignedIn() &&
+        request.resource.data.get('reporterUid', '') == request.auth.uid;
+    }
+
+    // 5. Community Question Telemetry (strict bounded +1 increments)
+    match /question_stats/{qId} {
+      allow read: if true;
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasOnly(['attempts', 'wrongCount', 'aidCount', 'updatedAt']) &&
+        request.resource.data.get('attempts', 0) >= 0 && request.resource.data.get('attempts', 0) <= 1 &&
+        request.resource.data.get('wrongCount', 0) >= 0 && request.resource.data.get('wrongCount', 0) <= 1 &&
+        request.resource.data.get('aidCount', 0) >= 0 && request.resource.data.get('aidCount', 0) <= 1;
+      allow update: if isSignedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts', 'wrongCount', 'aidCount', 'updatedAt']) &&
+        request.resource.data.get('attempts', 0) >= resource.data.get('attempts', 0) &&
+        request.resource.data.get('attempts', 0) <= resource.data.get('attempts', 0) + 1 &&
+        request.resource.data.get('wrongCount', 0) >= resource.data.get('wrongCount', 0) &&
+        request.resource.data.get('wrongCount', 0) <= resource.data.get('wrongCount', 0) + 1 &&
+        request.resource.data.get('aidCount', 0) >= resource.data.get('aidCount', 0) &&
+        request.resource.data.get('aidCount', 0) <= resource.data.get('aidCount', 0) + 1;
+      allow delete: if isAdmin();
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,14 @@
+MedBoard IM — Cloudflare Worker v2.0 Deployment Guide (3 Minutes)
+=================================================================
+1. Open Cloudflare Dashboard -> Workers & Pages -> your Worker -> Edit Code.
+2. Replace all code with cloudflare_worker/imp2-ai-worker.js (v2.0) and click Deploy.
+3. Go to Settings -> Variables & Secrets and verify:
+   - GEMINI_API_KEY (Google AI Studio)
+   - GROQ_API_KEY (console.groq.com)
+   - OPENROUTER_API_KEY (openrouter.ai)
+   - ZAI_API_KEY (api.z.ai) or ZHIPU_API_KEY (open.bigmodel.cn)
+   - DEEPSEEK_API_KEY (optional direct DeepSeek — uses deepseek-flash)
+   - REQUIRE_AUTH = "true" (recommended: enables free cryptographic RS256 Firebase JWT verification)
+   - FIREBASE_PROJECT_ID = "imp2-5bd05"
+4. Test health endpoint: GET https://<your-worker>.workers.dev/health
+5. In Firebase Console -> Firestore Database -> Rules, paste cloudflare_worker/medboard-firestore.rules and Publish.

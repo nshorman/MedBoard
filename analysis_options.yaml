@@ -1,0 +1,4 @@
+analyzer:
+  errors:
+    deprecated_member_use: ignore
+    unnecessary_import: ignore
